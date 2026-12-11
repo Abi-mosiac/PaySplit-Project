@@ -18,6 +18,10 @@
       "value": ""
     },
     {
+      "key": "refresh_token",
+      "value": ""
+    },
+    {
       "key": "beneficiary_id",
       "value": ""
     },
@@ -31,6 +35,10 @@
     },
     {
       "key": "notification_id",
+      "value": ""
+    },
+    {
+      "key": "transaction_id",
       "value": ""
     }
   ],
@@ -60,7 +68,8 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "if (pm.response.code === 201) pm.collectionVariables.set('token', pm.response.json().access_token);"
+                  "if (pm.response.code === 201) pm.collectionVariables.set('token', pm.response.json().access_token);",
+                  "if (pm.response.code === 200 || pm.response.code === 201) pm.collectionVariables.set('refresh_token', pm.response.json().refresh_token);"
                 ]
               }
             }
@@ -88,7 +97,39 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "if (pm.response.code === 200) pm.collectionVariables.set('token', pm.response.json().access_token);"
+                  "if (pm.response.code === 200) pm.collectionVariables.set('token', pm.response.json().access_token);",
+                  "if (pm.response.code === 200 || pm.response.code === 201) pm.collectionVariables.set('refresh_token', pm.response.json().refresh_token);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh session",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refresh_token\": \"{{refresh_token}}\"\n}"
+            },
+            "url": "{{base_url}}/auth/refresh"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  pm.collectionVariables.set('token', pm.response.json().access_token);",
+                  "  pm.collectionVariables.set('refresh_token', pm.response.json().refresh_token);",
+                  "}"
                 ]
               }
             }
@@ -296,6 +337,20 @@
             ],
             "url": "{{base_url}}/transactions"
           }
+        },
+        {
+          "name": "Get transaction receipt",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{token}}"
+              }
+            ],
+            "url": "{{base_url}}/transactions/{{transaction_id}}/receipt"
+          },
+          "description": "Returns the JSON receipt when the transaction has reached a final status."
         },
         {
           "name": "Statement",

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
 import smtplib
 import time
+from contextlib import asynccontextmanager
 from email.message import EmailMessage
 import httpx
 from datetime import datetime, timedelta, timezone
@@ -17,18 +19,26 @@ from typing import Optional
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr, Field, model_validator
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func, select, update
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from config import app_env, configured_database_url, demo_enabled, validate_environment
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./paysplit.db")
+DATABASE_URL = configured_database_url()
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
 SessionLocal = sessionmaker(engine, expire_on_commit=False)
+
+
+def demo_mode() -> bool:
+    enabled = demo_enabled()
+    if enabled and app_env() != "development":
+        raise RuntimeError("DEMO_MODE can only be enabled when APP_ENV=development")
+    return enabled
 
 
 class Base(DeclarativeBase):
@@ -40,10 +50,55 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     email: Mapped[str] = mapped_column(String(254), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(256))
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
     verified: Mapped[bool] = mapped_column(Boolean, default=False)
     kyc_identity_type: Mapped[Optional[str]] = mapped_column(String(8), nullable=True)
     kyc_identity_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     token_version: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RefreshSession(Base):
+    __tablename__ = "refresh_sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    family_id: Mapped[str] = mapped_column(String(36), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    replaced_by_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class KycCase(Base):
+    __tablename__ = "kyc_cases"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    identity_type: Mapped[str] = mapped_column(String(8))
+    identity_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24), index=True)
+    verification_method: Mapped[str] = mapped_column(String(24), default="dojah_sync", server_default="dojah_sync")
+    liveness_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class EmailVerification(Base):
+    __tablename__ = "email_verifications"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DemoEmailMessage(Base):
+    __tablename__ = "demo_email_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(254), index=True)
+    subject: Mapped[str] = mapped_column(String(180))
+    verification_token: Mapped[str] = mapped_column(String(200))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -201,7 +256,13 @@ class Audit(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
-app = FastAPI(title="PaySplit API", version="0.1.0", description="Ledger-first salary splitting API. Amounts are NGN naira unless stated; writes use integer kobo internally.")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_environment()
+    yield
+
+
+app = FastAPI(title="PaySplit API", version="0.1.0", description="Ledger-first salary splitting API. Amounts are NGN naira unless stated; writes use integer kobo internally.", lifespan=lifespan)
 bearer = HTTPBearer(auto_error=False)
 
 
@@ -245,6 +306,26 @@ def token_for(user_id: int) -> str:
     return f"{payload}:{sig}"
 
 
+def session_tokens(user: User, db: Session, family_id: Optional[str] = None) -> dict:
+    refresh_token = secrets.token_urlsafe(48)
+    token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
+    refresh_days = max(1, min(int(os.getenv("REFRESH_TOKEN_DAYS", "30")), 365))
+    db.add(RefreshSession(
+        user_id=user.id,
+        family_id=family_id or secrets.token_hex(16),
+        token_hash=token_hash,
+        expires_at=utcnow() + timedelta(days=refresh_days),
+    ))
+    access_minutes = int(os.getenv("ACCESS_TOKEN_MINUTES", "30"))
+    return {
+        "access_token": token_for(user.id),
+        "token_type": "bearer",
+        "expires_in": access_minutes * 60,
+        "refresh_token": refresh_token,
+        "refresh_expires_in": refresh_days * 86400,
+    }
+
+
 def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer), db: Session = Depends(db_session)) -> User:
     if not creds or creds.scheme.lower() != "bearer":
         raise HTTPException(401, "Bearer token required")
@@ -263,6 +344,18 @@ def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer), db: Sess
     return user
 
 
+def require_local_demo_request(request: Request):
+    if not demo_mode() or app_env() != "development":
+        raise HTTPException(404, "Not found")
+    client_host = request.client.host if request.client else ""
+    try:
+        is_loopback = ipaddress.ip_address(client_host).is_loopback
+    except ValueError:
+        is_loopback = False
+    if not is_loopback:
+        raise HTTPException(404, "Not found")
+
+
 class Signup(BaseModel):
     email: EmailStr
     password: str = Field(min_length=12, max_length=128)
@@ -273,6 +366,10 @@ class Login(BaseModel):
     password: str
 
 
+class EmailVerify(BaseModel):
+    token: str = Field(min_length=30, max_length=200)
+
+
 class PasswordResetConfirm(BaseModel):
     token: str = Field(min_length=30, max_length=200)
     new_password: str = Field(min_length=12, max_length=128)
@@ -280,6 +377,10 @@ class PasswordResetConfirm(BaseModel):
 
 class PasswordResetRequest(BaseModel):
     email: EmailStr
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=32, max_length=200)
 
 
 class WalletIn(BaseModel):
@@ -468,9 +569,13 @@ def notify_split_if_complete(db: Session, user: User, cycle_key: str):
     rows = list(db.scalars(select(LedgerEntry).where(
         LedgerEntry.user_id == user.id, LedgerEntry.cycle_key == cycle_key,
         LedgerEntry.type.in_(("saving", "transfer")))))
-    if all(row.status == "completed" for row in rows):
-        notify(db, user, f"split-completed:{cycle_key}", "split_completed", "Salary split completed",
-               f"Your PaySplit allocations for {cycle_key} have completed successfully.")
+    if all(row.status in {"completed", "simulated"} for row in rows):
+        simulated = any(row.status == "simulated" for row in rows)
+        event_type = "split_simulated" if simulated else "split_completed"
+        title = "Salary split simulated" if simulated else "Salary split completed"
+        message = (f"DEMO_MODE simulated allocations for {cycle_key}; no money moved."
+                   if simulated else f"Your PaySplit allocations for {cycle_key} have completed successfully.")
+        notify(db, user, f"split-{event_type}:{cycle_key}", event_type, title, message)
 
 
 def month_start() -> datetime:
@@ -543,6 +648,8 @@ def enqueue_job(db: Session, kind: str, user_id: int, cycle_key: str):
 
 
 def hepaid_request(method: str, path: str, *, payload: Optional[dict] = None, params: Optional[dict] = None, idempotency_key: Optional[str] = None):
+    if demo_mode():
+        raise HTTPException(503, "Provider calls are disabled in DEMO_MODE; no HePaid request was sent")
     key = os.getenv("HEPAID_SECRET_KEY", "")
     if not key.startswith("hp_test_sk_"):
         raise HTTPException(503, "A HePaid test secret key is required")
@@ -672,11 +779,24 @@ def signup(body: Signup, request: Request, db: Session = Depends(db_session)):
     email = body.email.lower()
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(409, "Email already registered")
-    user = User(email=email, password_hash=password_hash(body.password))
+    user = User(email=email, password_hash=password_hash(body.password), email_verified=not demo_mode())
     db.add(user); db.commit(); db.refresh(user)
     audit(db, user.id, "signup", {})
+    if demo_mode():
+        token = secrets.token_urlsafe(32)
+        db.add(EmailVerification(user_id=user.id,
+                                 token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                                 expires_at=utcnow() + timedelta(minutes=20)))
+        db.add(DemoEmailMessage(email=user.email, subject="Verify your PaySplit demo email",
+                                verification_token=token))
+        audit(db, user.id, "demo_email_verification_queued", {"delivery": "local_demo_mailbox"})
+        db.commit()
+        return {"message": "Check the local demo mailbox to verify this email",
+                "email_verification_required": True,
+                "user": {"id": user.id, "email": user.email, "email_verified": False}}
+    tokens = session_tokens(user, db)
     db.commit()
-    return {"access_token": token_for(user.id), "token_type": "bearer", "expires_in": int(os.getenv("ACCESS_TOKEN_MINUTES", "30"))*60, "user": {"id": user.id, "email": user.email, "verified": user.verified}}
+    return {**tokens, "user": {"id": user.id, "email": user.email, "verified": user.verified}}
 
 
 @app.post("/auth/login")
@@ -685,12 +805,93 @@ def login(body: Login, request: Request, db: Session = Depends(db_session)):
     user = db.scalar(select(User).where(User.email == body.email.lower()))
     if not user or not password_valid(body.password, user.password_hash):
         raise HTTPException(401, "Invalid email or password")
-    return {"access_token": token_for(user.id), "token_type": "bearer", "expires_in": int(os.getenv("ACCESS_TOKEN_MINUTES", "30"))*60}
+    if demo_mode() and not user.email_verified:
+        raise HTTPException(403, "Verify your email using the local demo mailbox before signing in")
+    tokens = session_tokens(user, db)
+    db.commit()
+    return tokens
+
+
+@app.get("/dev/mailbox/{email}")
+def demo_mailbox(email: str, request: Request, db: Session = Depends(db_session)):
+    require_local_demo_request(request)
+    normalized_email = email.lower()
+    message = db.scalar(select(DemoEmailMessage).where(DemoEmailMessage.email == normalized_email)
+                        .order_by(DemoEmailMessage.created_at.desc()).limit(1))
+    if not message:
+        raise HTTPException(404, "No demo email found")
+    return {"email": message.email, "subject": message.subject,
+            "verification_token": message.verification_token, "created_at": message.created_at}
+
+
+@app.post("/auth/email/verify")
+def verify_email(body: EmailVerify, db: Session = Depends(db_session)):
+    if not demo_mode():
+        raise HTTPException(404, "Not found")
+    token_hash = hashlib.sha256(body.token.encode()).hexdigest()
+    verification = db.scalar(select(EmailVerification).where(
+        EmailVerification.token_hash == token_hash, EmailVerification.used_at.is_(None)))
+    if not verification:
+        raise HTTPException(400, "Verification token is invalid or expired")
+    expires_at = verification.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= utcnow():
+        raise HTTPException(400, "Verification token is invalid or expired")
+    user = db.get(User, verification.user_id)
+    if not user:
+        raise HTTPException(400, "Verification token is invalid or expired")
+    user.email_verified = True
+    verification.used_at = utcnow()
+    audit(db, user.id, "email_verified", {"delivery": "local_demo_mailbox"})
+    db.commit()
+    return {"email_verified": True, "message": "Email verified; sign in to continue"}
+
+
+@app.post("/auth/refresh")
+def refresh_session(body: RefreshRequest, db: Session = Depends(db_session)):
+    token_hash = hashlib.sha256(body.refresh_token.encode()).hexdigest()
+    session = db.scalar(select(RefreshSession).where(RefreshSession.token_hash == token_hash))
+    if not session:
+        raise HTTPException(401, "Invalid or expired refresh token")
+    expires_at = session.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if session.revoked_at is not None:
+        db.execute(update(RefreshSession).where(
+            RefreshSession.family_id == session.family_id,
+            RefreshSession.revoked_at.is_(None),
+        ).values(revoked_at=utcnow()))
+        db.commit()
+        raise HTTPException(401, "Refresh token reuse detected; sign in again")
+    if expires_at <= utcnow():
+        session.revoked_at = utcnow()
+        db.commit()
+        raise HTTPException(401, "Invalid or expired refresh token")
+    changed = db.execute(update(RefreshSession).where(
+        RefreshSession.id == session.id,
+        RefreshSession.revoked_at.is_(None),
+    ).values(revoked_at=utcnow())).rowcount
+    if changed != 1:
+        db.rollback()
+        raise HTTPException(401, "Invalid or expired refresh token")
+    user = db.get(User, session.user_id)
+    if not user:
+        db.rollback()
+        raise HTTPException(401, "Invalid or expired refresh token")
+    rotated = session_tokens(user, db, session.family_id)
+    session.replaced_by_hash = hashlib.sha256(rotated["refresh_token"].encode()).hexdigest()
+    db.commit()
+    return rotated
 
 
 @app.post("/auth/logout", status_code=204)
 def logout(user: User = Depends(current_user), db: Session = Depends(db_session)):
     user.token_version += 1
+    db.execute(update(RefreshSession).where(
+        RefreshSession.user_id == user.id,
+        RefreshSession.revoked_at.is_(None),
+    ).values(revoked_at=utcnow()))
     audit(db, user.id, "logout_all_sessions", {})
     db.commit()
 
@@ -738,6 +939,10 @@ def password_reset_confirm(body: PasswordResetConfirm, db: Session = Depends(db_
         raise HTTPException(400, "Reset token is invalid or expired")
     user.password_hash = password_hash(body.new_password)
     user.token_version += 1
+    db.execute(update(RefreshSession).where(
+        RefreshSession.user_id == user.id,
+        RefreshSession.revoked_at.is_(None),
+    ).values(revoked_at=utcnow()))
     reset.used_at = utcnow()
     audit(db, user.id, "password_reset", {})
     db.commit()
@@ -747,12 +952,40 @@ def password_reset_confirm(body: PasswordResetConfirm, db: Session = Depends(db_
 @app.post("/kyc/verify", status_code=202)
 def kyc_start(body: KYCRequest, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
     enforce_rate_limit(db, request, "kyc", str(user.id), limit=5, period_seconds=3600)
+    is_nin = bool(body.nin)
+    identity_type = "Nin" if is_nin else "Bvn"
+    identity_hash = identity_digest(identity_type, body.nin or body.bvn)
+    if demo_mode():
+        case = KycCase(user_id=user.id, identity_type=identity_type, identity_hash=identity_hash,
+                       status="simulated_verified", verification_method="demo_simulated",
+                       liveness_score=98.0, completed_at=utcnow())
+        user.verified = True
+        user.kyc_identity_type = identity_type
+        user.kyc_identity_hash = identity_hash
+        db.add(case)
+        db.flush()
+        audit(db, user.id, "kyc_result", {"provider": "local_demo", "case_id": case.id,
+                                           "result": "simulated_verified", "liveness_score": 98.0})
+        notify(db, user, f"kyc:{case.id}", "verification_result", "Simulated demo identity check",
+               "DEMO_MODE simulated verification. Dojah was not contacted; this status is not a real KYC result.")
+        db.commit()
+        return {"case_id": case.id, "status": "simulated_verified", "verified": True,
+                "verification_mode": "simulated", "provider_contacted": False}
     app_id = os.getenv("DOJAH_APP_ID")
     secret = os.getenv("DOJAH_SECRET_KEY")
     if not app_id or not secret:
         raise HTTPException(503, "KYC provider is not configured")
     base = os.getenv("DOJAH_BASE_URL", "https://sandbox.dojah.io").rstrip("/")
-    is_nin = bool(body.nin)
+    case = KycCase(
+        user_id=user.id,
+        identity_type=identity_type,
+        identity_hash=identity_hash,
+        status="pending",
+        verification_method="dojah_sync",
+    )
+    db.add(case)
+    db.commit()
+    db.refresh(case)
     path = "/api/v1/kyc/nin/verify" if is_nin else "/v1/kyc/bvn/verify"
     id_payload = {"nin" if is_nin else "bvn": body.nin or body.bvn, "selfie_image": body.selfie_image}
     headers = {"Authorization": secret, "AppId": app_id, "Accept": "application/json"}
@@ -765,7 +998,9 @@ def kyc_start(body: KYCRequest, request: Request, user: User = Depends(current_u
             liveness_response.raise_for_status()
             liveness_result = liveness_response.json()
     except (httpx.HTTPError, ValueError):
-        audit(db, user.id, "kyc_provider_error", {"provider": "dojah"}); db.commit()
+        case.status = "provider_error"
+        case.completed_at = utcnow()
+        audit(db, user.id, "kyc_provider_error", {"provider": "dojah", "case_id": case.id}); db.commit()
         raise HTTPException(502, "KYC provider request failed")
 
     entity = identity_result.get("entity", {}) if isinstance(identity_result, dict) else {}
@@ -774,19 +1009,34 @@ def kyc_start(body: KYCRequest, request: Request, user: User = Depends(current_u
     # Dojah's published default liveness success band begins at 65/100. Unknown
     # response shapes or pending scores stay unverified; they cannot unlock transfers.
     user.verified = selfie_match is True and live_score is not None and live_score >= 65
+    case.status = "verified" if user.verified else "review_required"
+    case.liveness_score = live_score
+    case.completed_at = utcnow()
     if user.verified:
-        user.kyc_identity_type = "Nin" if is_nin else "Bvn"
-        user.kyc_identity_hash = identity_digest(user.kyc_identity_type, body.nin or body.bvn)
+        user.kyc_identity_type = identity_type
+        user.kyc_identity_hash = case.identity_hash
     else:
         user.kyc_identity_type = None
         user.kyc_identity_hash = None
     result = "verified" if user.verified else "review_required"
-    audit(db, user.id, "kyc_result", {"provider": "dojah", "result": result, "liveness_score": live_score})
-    event_key = f"kyc:{time.time_ns()}"
+    audit(db, user.id, "kyc_result", {"provider": "dojah", "case_id": case.id, "result": result, "liveness_score": live_score})
+    event_key = f"kyc:{case.id}"
     message = "Your identity verification was successful." if user.verified else "Your identity verification needs further review. Transfers remain disabled until verification succeeds."
     notify(db, user, event_key, "verification_result", "Identity verification update", message)
     db.commit()
-    return {"status": result, "verified": user.verified}
+    return {"case_id": case.id, "status": result, "verified": user.verified,
+            "verification_mode": "dojah_sandbox", "provider_contacted": True}
+
+
+@app.get("/kyc/cases")
+def list_kyc_cases(user: User = Depends(current_user), limit: int = 20, db: Session = Depends(db_session)):
+    limit = max(1, min(limit, 100))
+    cases = db.scalars(select(KycCase).where(KycCase.user_id == user.id)
+                       .order_by(KycCase.created_at.desc()).limit(limit))
+    return [{"id": case.id, "identity_type": case.identity_type, "status": case.status,
+             "verification_method": case.verification_method,
+             "liveness_score": case.liveness_score, "created_at": case.created_at,
+             "completed_at": case.completed_at} for case in cases]
 
 
 def _find_liveness_score(value):
@@ -853,6 +1103,17 @@ def create_income_account(body: IncomeAccountIn, request: Request, user: User = 
     if existing:
         return {"reference": existing.reference, "status": existing.status, "accounts": json.loads(existing.account_data)}
     ref = f"paysplit-user-{user.id}"
+    if demo_mode():
+        accounts = [{"bankName": "PaySplit Demo Bank", "accountNumber": "0000000000",
+                     "accountName": body.account_name, "simulation": True}]
+        account = IncomeAccount(user_id=user.id, hepaid_id=f"demo-income-{user.id}",
+                                reference=f"demo-{ref}", account_data=json.dumps(accounts),
+                                status="simulated")
+        db.add(account)
+        audit(db, user.id, "income_account_created", {"provider": "local_demo", "simulation": True})
+        db.commit()
+        return {"reference": account.reference, "status": "simulated", "provider": "local_demo",
+                "provider_contacted": False, "accounts": accounts}
     result = hepaid_request("POST", "/virtual-accounts", idempotency_key=f"income-account-{user.id}", payload={
         "reference": ref,
         "customer": {"email": user.email, "name": body.account_name, "externalId": str(user.id)},
@@ -878,8 +1139,8 @@ def get_income_account(user: User = Depends(current_user), db: Session = Depends
 
 @app.post("/wallets", status_code=201)
 def create_wallet(body: WalletIn, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    key = os.getenv("HEPAID_SECRET_KEY", "")
-    if os.getenv("APP_ENV") == "production" and not key:
+    key = "" if demo_mode() else os.getenv("HEPAID_SECRET_KEY", "")
+    if app_env() == "production" and not key:
         raise HTTPException(503, "HePaid sandbox/provider is not configured")
     provider_data = None
     if key:
@@ -915,7 +1176,7 @@ def create_wallet(body: WalletIn, user: User = Depends(current_user), db: Sessio
 
 @app.get("/wallets")
 def list_wallets(user: User = Depends(current_user), db: Session = Depends(db_session)):
-    return [{"id": w.id, "name": w.name, "currency": w.currency, "balance": f"{Decimal(w.balance_kobo)/100:.2f}", "provider_status": w.provider_status} for w in db.scalars(select(Wallet).where(Wallet.user_id == user.id))]
+    return [{"id": w.id, "name": w.name, "currency": w.currency, "balance": f"{Decimal(w.balance_kobo)/100:.2f}", "provider_status": w.provider_status, "funding_accounts": json.loads(w.account_data or "[]")} for w in db.scalars(select(Wallet).where(Wallet.user_id == user.id))]
 
 
 @app.patch("/wallets/{wallet_id}")
@@ -995,17 +1256,43 @@ def kobo(value: Decimal) -> int:
     return int((value * 100).quantize(Decimal("1"), rounding=ROUND_DOWN))
 
 
-def perform_split(db: Session, user: User, amount: int, cycle_key: str, source_ref: str):
-    if db.scalar(select(LedgerEntry).where(LedgerEntry.user_id == user.id, LedgerEntry.cycle_key == cycle_key, LedgerEntry.type == "payin")):
-        return {"cycle_key": cycle_key, "status": "already_processed"}
-    enforce_monthly_payin_limit(db, user, amount)
-    payin = LedgerEntry(user_id=user.id, cycle_key=cycle_key, idempotency_key=f"payin:{user.id}:{cycle_key}", type="payin", amount_kobo=amount, status="completed", provider_reference=source_ref, description="Salary pay-in")
-    db.add(payin); db.flush(); post_journal(db, payin)
+def perform_split(db: Session, user: User, amount: int, cycle_key: str, source_ref: str,
+                  recorded_payin: Optional[LedgerEntry] = None):
+    existing_payin = db.scalar(select(LedgerEntry).where(
+        LedgerEntry.user_id == user.id, LedgerEntry.cycle_key == cycle_key,
+        LedgerEntry.type == "payin"))
+    existing_allocations = db.scalar(select(LedgerEntry.id).where(
+        LedgerEntry.user_id == user.id, LedgerEntry.cycle_key == cycle_key,
+        LedgerEntry.type.in_(("saving", "transfer"))).limit(1))
+    if existing_payin:
+        if recorded_payin is None or existing_payin.id != recorded_payin.id or existing_allocations:
+            return {"cycle_key": cycle_key, "status": "already_processed"}
+        payin = existing_payin
+        amount = payin.amount_kobo
+        source_ref = payin.provider_reference or source_ref
+    else:
+        if recorded_payin is not None:
+            raise HTTPException(404, "Recorded salary not found")
+        enforce_monthly_payin_limit(db, user, amount)
+        payin = LedgerEntry(user_id=user.id, cycle_key=cycle_key,
+                            idempotency_key=f"payin:{user.id}:{cycle_key}", type="payin",
+                            amount_kobo=amount,
+                            status="simulated" if demo_mode() else "completed",
+                            provider_reference=source_ref,
+                            description="Simulated salary pay-in" if demo_mode() else "Salary pay-in")
+        db.add(payin)
+        db.flush()
+        post_journal(db, payin)
     rules = list(db.scalars(select(Rule).where(Rule.user_id == user.id, Rule.enabled == True)))
     pct = sum(r.amount for r in rules if r.kind == "percent")
     if pct > 10000:
         raise HTTPException(422, "Combined percentage rules cannot exceed 100%")
-    allocations = [(r, r.amount if r.kind == "fixed" else amount * r.amount // 10000) for r in rules]
+    allocations = [
+        (r, r.amount if r.kind == "fixed" else int(
+            (Decimal(amount) * Decimal(r.amount) / Decimal(10000))
+            .quantize(Decimal("1"), rounding=ROUND_DOWN)))
+        for r in rules
+    ]
     total = sum(a for _, a in allocations)
     if total > amount:
         raise HTTPException(422, "Rules exceed this pay-in; no funds were moved")
@@ -1021,7 +1308,11 @@ def perform_split(db: Session, user: User, amount: int, cycle_key: str, source_r
         entry = LedgerEntry(user_id=user.id, wallet_id=wallet.id, cycle_key=cycle_key, idempotency_key=f"split:{user.id}:{cycle_key}:{rule.id}", type="saving" if rule.beneficiary_id is None else "transfer", amount_kobo=allocation, status="pending", description=f"Split rule {rule.id}")
         db.add(entry)
         db.flush(); post_journal(db, entry)
-        if rule.beneficiary_id:
+        if demo_mode():
+            entry.status = "simulated"
+            if not rule.beneficiary_id:
+                wallet.balance_kobo += allocation
+        elif rule.beneficiary_id:
             # Submit after the webhook response; the worker uses this stable row key.
             entry.status = "awaiting_provider"
         else:
@@ -1032,27 +1323,63 @@ def perform_split(db: Session, user: User, amount: int, cycle_key: str, source_r
                 # Local development wallet mirror; outgoing transfers never inflate savings balances.
                 wallet.balance_kobo += allocation
                 entry.status = "completed"
+    if demo_mode():
+        payin.status = "simulated_processed"
     enqueue_cycle_jobs(db, user.id, cycle_key)
-    provider_pending = any(a and (r.beneficiary_id or db.get(Wallet, r.wallet_id).provider_reference) for r, a in allocations)
-    split_status = "pending_provider" if provider_pending else "completed"
-    if split_status == "completed":
+    provider_pending = (not demo_mode() and
+                        any(a and (r.beneficiary_id or db.get(Wallet, r.wallet_id).provider_reference)
+                            for r, a in allocations))
+    split_status = "simulated" if demo_mode() else ("pending_provider" if provider_pending else "completed")
+    if split_status in {"simulated", "completed"}:
         notify_split_if_complete(db, user, cycle_key)
     audit(db, user.id, "split_created", {"cycle_key": cycle_key, "income_kobo": amount, "allocated_kobo": total, "remainder_kobo": amount-total})
     db.commit()
-    return {"cycle_key": cycle_key, "status": split_status, "income": f"{Decimal(amount)/100:.2f}", "allocated": f"{Decimal(total)/100:.2f}", "remainder": f"{Decimal(amount-total)/100:.2f}"}
+    return {"cycle_key": cycle_key, "status": split_status,
+            "simulation": demo_mode(), "provider_calls_made": False if demo_mode() else None,
+            "income": f"{Decimal(amount)/100:.2f}",
+            "allocated": f"{Decimal(total)/100:.2f}",
+            "remainder": f"{Decimal(amount-total)/100:.2f}"}
 
 
 @app.post("/payins/manual", status_code=202)
 def manual_payin(body: PayIn, user: User = Depends(current_user), db: Session = Depends(db_session)):
     # Development/manual trigger only. Never accept client-authored pay-ins in production.
-    if os.getenv("APP_ENV", "development") == "production":
+    if app_env() == "production":
         raise HTTPException(404, "Not found")
+    if demo_mode():
+        existing = db.scalar(select(LedgerEntry).where(
+            LedgerEntry.user_id == user.id, LedgerEntry.cycle_key == body.cycle_key,
+            LedgerEntry.type == "payin"))
+        if existing:
+            has_split = db.scalar(select(LedgerEntry.id).where(
+                LedgerEntry.user_id == user.id, LedgerEntry.cycle_key == body.cycle_key,
+                LedgerEntry.type.in_(("saving", "transfer"))).limit(1))
+            return {"cycle_key": body.cycle_key,
+                    "status": "already_processed" if has_split or existing.status == "simulated_processed" else "already_recorded",
+                    "simulation": True, "provider_calls_made": False}
+        amount = kobo(body.amount)
+        enforce_monthly_payin_limit(db, user, amount)
+        payin = LedgerEntry(user_id=user.id, cycle_key=body.cycle_key,
+                            idempotency_key=f"payin:{user.id}:{body.cycle_key}",
+                            type="payin", amount_kobo=amount, status="simulated",
+                            provider_reference=body.provider_reference or f"demo:{body.cycle_key}",
+                            description="Simulated salary received (DEMO_MODE)")
+        db.add(payin)
+        db.flush()
+        post_journal(db, payin)
+        audit(db, user.id, "demo_payin_recorded", {"cycle_key": body.cycle_key, "amount_kobo": amount})
+        db.commit()
+        return {"cycle_key": body.cycle_key, "status": "simulated_received",
+                "simulation": True, "provider_calls_made": False,
+                "income": f"{Decimal(amount)/100:.2f}"}
     result = perform_split(db, user, kobo(body.amount), body.cycle_key, body.provider_reference or f"manual:{body.cycle_key}")
     return result
 
 
 @app.post("/webhooks/hepaid")
 async def hepaid_webhook(request: Request, db: Session = Depends(db_session)):
+    if demo_mode():
+        raise HTTPException(404, "Provider webhooks are disabled in DEMO_MODE")
     raw = await request.body()
     secret = os.getenv("HEPAID_WEBHOOK_SECRET", "")
     signature = request.headers.get("HePaid-Signature", "")
@@ -1134,6 +1461,15 @@ async def hepaid_webhook(request: Request, db: Session = Depends(db_session)):
 def run_split(cycle_key: str, user: User = Depends(current_user), db: Session = Depends(db_session)):
     payin = db.scalar(select(LedgerEntry).where(LedgerEntry.user_id == user.id, LedgerEntry.cycle_key == cycle_key, LedgerEntry.type == "payin"))
     if not payin: raise HTTPException(404, "No pay-in found for this cycle")
+    if demo_mode():
+        if payin.status == "simulated_processed":
+            return {"cycle_key": cycle_key, "status": "already_processed",
+                    "simulation": True, "provider_calls_made": False}
+        if payin.status != "simulated":
+            raise HTTPException(409, "Only locally simulated pay-ins can be split in DEMO_MODE")
+        return perform_split(db, user, payin.amount_kobo, cycle_key,
+                             payin.provider_reference or f"demo:{cycle_key}",
+                             recorded_payin=payin)
     jobs = list(db.scalars(select(OutboxJob).where(OutboxJob.user_id == user.id, OutboxJob.cycle_key == cycle_key, OutboxJob.status == "dead")))
     if jobs:
         for job in jobs:
@@ -1154,7 +1490,7 @@ def transactions(user: User = Depends(current_user), limit: int = 100, db: Sessi
 def transaction_receipt(transaction_id: int, user: User = Depends(current_user), db: Session = Depends(db_session)):
     row = db.scalar(select(LedgerEntry).where(LedgerEntry.id == transaction_id, LedgerEntry.user_id == user.id))
     if not row: raise HTTPException(404, "Transaction not found")
-    if row.status not in {"completed", "failed", "reversed"}:
+    if row.status not in {"completed", "failed", "reversed", "simulated", "simulated_processed"}:
         raise HTTPException(409, "Receipt is available after the transaction reaches a final status")
     return {"receipt_number": f"PS-{row.id:010d}", "transaction_id": row.id, "type": row.type, "amount": f"{Decimal(row.amount_kobo)/100:.2f}", "currency": "NGN", "status": row.status, "reference": row.provider_reference, "description": row.description, "created_at": row.created_at}
 
@@ -1194,9 +1530,10 @@ def statement(user: User = Depends(current_user), db: Session = Depends(db_sessi
     credits = sum(r.amount_kobo for r in rows if r.type in ("payin", "payin_unallocated"))
     fees = sum(r.amount_kobo for r in rows if r.type == "provider_fee")
     allocations = sum(r.amount_kobo for r in rows if r.type in ("saving", "transfer") and r.status == "completed")
+    simulated = sum(r.amount_kobo for r in rows if r.type in ("saving", "transfer") and r.status == "simulated")
     pending = sum(r.amount_kobo for r in rows if r.type in ("saving", "transfer") and r.status in ("pending", "processing", "awaiting_provider"))
-    unallocated = max(0, credits - allocations - pending)
-    return {"currency": "NGN", "net_payins": f"{Decimal(credits)/100:.2f}", "provider_fees": f"{Decimal(fees)/100:.2f}", "completed_allocations": f"{Decimal(allocations)/100:.2f}", "pending_allocations": f"{Decimal(pending)/100:.2f}", "unallocated_balance": f"{Decimal(unallocated)/100:.2f}", "entries": len(rows), "transactions": [{"id": r.id, "type": r.type, "amount": f"{Decimal(r.amount_kobo)/100:.2f}", "status": r.status, "created_at": r.created_at} for r in rows]}
+    unallocated = max(0, credits - allocations - simulated - pending)
+    return {"currency": "NGN", "net_payins": f"{Decimal(credits)/100:.2f}", "provider_fees": f"{Decimal(fees)/100:.2f}", "completed_allocations": f"{Decimal(allocations)/100:.2f}", "simulated_allocations": f"{Decimal(simulated)/100:.2f}", "pending_allocations": f"{Decimal(pending)/100:.2f}", "unallocated_balance": f"{Decimal(unallocated)/100:.2f}", "entries": len(rows), "transactions": [{"id": r.id, "type": r.type, "amount": f"{Decimal(r.amount_kobo)/100:.2f}", "status": r.status, "created_at": r.created_at} for r in rows]}
 
 
 @app.get("/openapi.json", include_in_schema=False)

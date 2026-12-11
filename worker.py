@@ -11,6 +11,7 @@ from sqlalchemy import and_, or_, select, update
 
 load_dotenv()
 
+from config import validate_worker_environment
 from main import LedgerEntry, Notification, OutboxJob, SessionLocal, User, dispatch_notification_email, dispatch_savings_credits, dispatch_transfers, notify, notify_split_if_complete, post_terminal_journal, reconcile_transfers, utcnow
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -104,6 +105,7 @@ def process(job: dict):
 
 
 def main():
+    validate_worker_environment()
     logger.info("PaySplit outbox worker started")
     while True:
         job = claim_one()

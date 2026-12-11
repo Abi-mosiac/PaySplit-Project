@@ -2,6 +2,8 @@
 
 Backend implementation for the PaySplit assessment. It uses FastAPI, SQLAlchemy, and SQLite by default. All monetary amounts are stored as integer kobo; API money values are decimal NGN strings. Swagger UI is available at `/docs`, the OpenAPI document at `/openapi.json`, and an importable [Postman collection](PaySplit.postman_collection.json) is included.
 
+A presenter-led, 3–4 minute local walkthrough is in [DEMO.md](DEMO.md); it runs the real API split flow against a disposable database.
+
 ## Run locally
 
 ```sh
@@ -25,16 +27,16 @@ For production, use PostgreSQL, set `APP_ENV=production`, use a secret manager f
 
 ## Implemented API surface
 
-- `POST /auth/signup`, `POST /auth/login`, `POST /auth/logout`, `POST /auth/password-reset/request`, `POST /auth/password-reset/confirm`, `GET /me`; signed short-lived bearer tokens with revocation, reset tokens stored as hashes, and PBKDF2 password hashes. Password reset email needs SMTP environment settings.
+- `POST /auth/signup`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `POST /auth/password-reset/request`, `POST /auth/password-reset/confirm`, `GET /me`; signed short-lived bearer tokens and rotating opaque refresh tokens stored as hashes, reset tokens stored as hashes, and PBKDF2 password hashes. Reuse of a rotated refresh token revokes its token family. Password reset email needs SMTP environment settings.
 - Database-backed request limits apply to sign-up, sign-in, password reset, KYC, and income-account creation.
 - `GET /limits` reports each user's verification tier and remaining calendar-month pay-in allowance. Defaults are 100,000 NGN for unverified users and 10,000,000 NGN for verified users; deployments can set `UNVERIFIED_MONTHLY_PAYIN_LIMIT_NGN` and `VERIFIED_MONTHLY_PAYIN_LIMIT_NGN`. These are configurable product defaults, not regulatory advice.
 - `POST /wallets`, `GET /wallets`, `PATCH /wallets/{id}`, `DELETE /wallets/{id}`.
 - `POST /beneficiaries`, `GET /beneficiaries`, `PATCH /beneficiaries/{id}`, `DELETE /beneficiaries/{id}`. Account numbers are masked in responses.
 - `POST /rules`, `GET /rules`, `PATCH /rules/{id}`, `DELETE /rules/{id}`. Fixed rules use NGN amounts; percentage rules use percentages. Amounts are converted to kobo/basis points internally.
 - `POST /income-account`, `GET /income-account` reserve and read a HePaid NGN virtual account. Creation requires an already KYC-verified user and a NIN/BVN for the gateway.
-- `POST /payins/manual` (development only), `POST /splits/{cycle_key}/run`, `GET /transactions`, `GET /ledger/journals`, `GET /statements`.
+- `POST /payins/manual` (development only), `POST /splits/{cycle_key}/run`, `GET /transactions`, `GET /transactions/{id}/receipt` (final transactions only), `GET /ledger/journals`, `GET /statements`.
 - `GET /notifications` and `POST /notifications/{id}/read` expose user-scoped verification, split, and transfer alerts. SMTP email delivery uses the durable worker outbox when `SMTP_HOST`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM` are configured (587 with STARTTLS or 465 with TLS).
-- `/kyc/verify` calls Dojah's BVN/NIN selfie-verification and liveness endpoints when sandbox credentials are configured. It only approves a clear selfie match plus a numeric liveness score of at least 65; uncertain responses remain unverified.
+- `POST /kyc/verify` calls Dojah's BVN/NIN selfie-verification and liveness endpoints when sandbox credentials are configured. It only approves a clear selfie match plus a numeric liveness score of at least 65; uncertain responses remain unverified. `GET /kyc/cases` lists the authenticated user's persisted attempt outcomes.
 - `POST /webhooks/hepaid` verifies the raw-body HMAC signature and five-minute timestamp, de-duplicates event IDs, posts virtual-account credits, and updates transfer outcomes. Provider actions are written to a transactional outbox and processed by `worker.py`, with exponential retry and transfer status reconciliation.
 - Alembic manages the initial schema and upgrades from the earlier local development schema.
 
@@ -52,23 +54,28 @@ All protected routes require `Authorization: Bearer <access_token>`. Error respo
 
 ## Assessment status and production work required
 
-This repository is not ready for a live-money deployment. HePaid's test virtual account, name-enquiry, transfer, wallet-credit, and signed webhook calls are implemented. The sandbox key in the assessment PDF returned HTTP 401 on a read-only product check. Dojah calls are wired, but no Dojah sandbox credentials are configured. Configure `HEPAID_SECRET_KEY`, `HEPAID_WEBHOOK_SECRET`, `HEPAID_BASE_URL`, `DOJAH_APP_ID`, `DOJAH_SECRET_KEY`, and `DOJAH_BASE_URL` as secrets/environment variables, then complete sandbox runs. Raw KYC IDs and selfie data are sent to providers but are not persisted; a keyed digest of the verified ID is stored to ensure the same ID is used for provider accounts.
+This repository is not ready for a live-money deployment. HePaid's test virtual account, name-enquiry, transfer, wallet-credit, and signed webhook calls are implemented. The sandbox key in the assessment PDF returned HTTP 401 on a read-only product check. Dojah calls are wired, but no Dojah sandbox credentials are configured. Configure `HEPAID_SECRET_KEY`, `HEPAID_WEBHOOK_SECRET`, `HEPAID_BASE_URL`, `DOJAH_APP_ID`, `DOJAH_SECRET_KEY`, and `DOJAH_BASE_URL` as secrets/environment variables, then complete sandbox runs. Raw KYC IDs and selfie data are sent to providers but are not persisted; KYC cases retain only the identity type, a keyed identity digest, verification status, and liveness score.
 
 - HePaid income-account and savings-wallet creation, wallet credits, signed event callbacks, idempotent transfer submission, durable outbox retries, and transfer status reconciliation are implemented. They still need an end-to-end sandbox run with configured credentials.
-- Dojah KYC is synchronous (selfie verification plus liveness). Signed callbacks and persistent KYC case management are not implemented. Unverified beneficiaries are blocked at split time.
-- Access sessions expire and logout revokes all active access tokens; refresh-token rotation is not implemented. Notifications are persisted in-app, and event emails are queued durably when SMTP is configured. SMTP delivery still needs a sandbox account test.
+- Dojah KYC is synchronous (selfie verification plus liveness), and per-user attempt outcomes are persisted. Signed callbacks and provider-driven asynchronous case updates are not implemented. Unverified beneficiaries are blocked at split time.
+- Access sessions expire, refresh tokens rotate and are stored as hashes, and logout/password reset revoke active sessions. Notifications are persisted in-app, and event emails are queued durably when SMTP is configured. SMTP delivery still needs a sandbox account test.
 - Every pay-in and allocation now creates balanced debit/credit journal postings; provider payout success and failure append settlement or reversal postings. This is an auditable assessment ledger, not yet a full bank reconciliation or production accounting system.
-- Provider-branded receipts and production deployment are outstanding.
+- Structured JSON receipts are available for final transactions. Provider-branded receipt templates and production deployment are outstanding.
 
 No provider credential from the assessment PDF is copied into the repository. Set sandbox credentials through environment secrets. A live API URL and demo recording require a hosting account/project and end-to-end sandbox runs, so neither is claimed here.
 
 ## Tool-choice write-up
 
-- **Python 3.12 + FastAPI:** typed request validation and generated OpenAPI make the separate web/mobile API easy to consume.
-- **SQLAlchemy + Alembic:** portable persistence for SQLite/PostgreSQL with versioned schema changes.
-- **Integer kobo + Decimal:** avoids binary floating-point errors in monetary calculations.
-- **PBKDF2 + HMAC bearer tokens:** dependency-light local auth foundation; production should use a vetted JWT/session implementation, key rotation, rate limits, MFA policy, and refresh/revocation storage.
-- **Docker:** portable packaging for a free container host. HePaid and Dojah are the selected sandbox providers; actual credentials and host configuration remain environment-specific.
+- **Language — Python 3.12:** one language for the HTTP API, provider worker, and local demo. Its typing and mature financial/API libraries keep the backend straightforward to review.
+- **API framework — FastAPI:** request/response validation with Pydantic, dependency-based authentication and database sessions, and an automatically generated OpenAPI contract at `/docs`.
+- **Persistence and migrations — SQLAlchemy + Alembic:** SQLAlchemy maps application records to relational tables; Alembic versions schema changes so local SQLite databases and hosted PostgreSQL databases can be upgraded consistently.
+- **Databases — SQLite for local development; PostgreSQL for deployment:** SQLite makes the simulated walkthrough easy to run without a database service. PostgreSQL is the deployment target for concurrent API and worker processes.
+- **Money representation — integer kobo + `Decimal`:** all persisted amounts use whole kobo, and API amounts use decimal NGN strings to avoid binary floating-point rounding.
+- **Authentication — PBKDF2 password hashes, HMAC-signed access tokens, and hashed rotating refresh tokens:** this keeps secrets out of stored token records and supports revocation. A live financial service still needs a reviewed identity/session design, key rotation, and an MFA policy.
+- **Provider sandboxes — HePaid + Dojah:** HePaid is used for virtual accounts, savings wallets, transfers, and payment callbacks; Dojah is used for identity and liveness checks. Provider credentials are environment secrets. Sandbox behavior must be verified with valid provider accounts before a live integration is claimed.
+- **Local sandbox — disposable SQLite database + simulated pay-in:** `demo.py` drives the real HTTP API through signup, wallet/rule setup, splitting, duplicate-cycle handling, and journal reads. It does not call either provider or move money.
+- **Developer tools — `venv`/`pip`, Uvicorn, Alembic, and Postman:** `venv` isolates Python dependencies, Uvicorn runs the ASGI app, Alembic applies schema upgrades, and the Postman collection provides reusable API requests.
+- **Packaging/platform — Docker:** the Dockerfile packages the API and migrations; the worker runs as a second service from the same image. No hosting platform has been selected or deployed, since that requires a hosting account, public HTTPS URL, and configured provider credentials.
 
 ## Deployment
 
